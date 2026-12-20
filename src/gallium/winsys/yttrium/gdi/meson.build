@@ -58,4 +58,13 @@ if with_tests
     ),
     suite : ['yttrium'],
   )
+  test(
+    'yttrium_vertex_span',
+    executable(
+      'yttrium_vertex_span_test',
+      files('tests/yttrium_vertex_span_test.c'),
+      include_directories : include_directories('.'),
+    ),
+    suite : ['yttrium'],
+  )
 endif
