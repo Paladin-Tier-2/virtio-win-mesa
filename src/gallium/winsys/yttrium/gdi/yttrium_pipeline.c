@@ -21,6 +21,7 @@
 #include "yttrium_resource.h"
 #include "yttrium_shader.h"
 #include "yttrium_trace.h"
+#include "yttrium_vertex_span.h"
 
 #ifndef VK_LOD_CLAMP_NONE
 #define VK_LOD_CLAMP_NONE 1000.0f
@@ -3657,11 +3658,16 @@ yttrium_pipeline_add_instance_divisor_upload(
    bool available_bounded,
    uint64_t buffer_offset,
    uint32_t stride,
+   uint32_t binding_span,
    uint32_t start_instance,
    uint32_t instance_count,
    uint32_t divisor)
 {
-   if (!out || !base || !stride || !instance_count || divisor == 1)
+   /* Per-instance stride duplication cannot preserve attributes that reach
+    * past stride into adjacent source instances.
+    */
+   if (!out || !base || !stride || !instance_count || divisor == 1 ||
+       binding_span > stride)
       return false;
 
    const uint64_t last_source_instance =
@@ -3804,6 +3810,36 @@ yttrium_pipeline_add_zero_vertex_upload(
    return true;
 }
 
+static bool
+yttrium_pipeline_add_padded_vertex_upload(
+   struct yttrium_pipeline_draw_upload *out,
+   const uint8_t *data,
+   uint64_t copy_size,
+   uint64_t total_size)
+{
+   if (!out || !data || !total_size || copy_size > total_size ||
+       total_size > SIZE_MAX ||
+       out->vertex_upload_count >=
+          YTTRIUM_VENUS_MAX_PIPELINE_VERTEX_BINDINGS)
+      return false;
+
+   uint8_t *padded = CALLOC(1, (size_t)total_size);
+   if (!padded)
+      return false;
+
+   if (copy_size)
+      memcpy(padded, data, (size_t)copy_size);
+
+   const uint32_t upload_index = out->vertex_upload_count;
+   if (!yttrium_pipeline_add_vertex_upload(out, padded, total_size)) {
+      FREE(padded);
+      return false;
+   }
+
+   out->owned_vertex_data[upload_index] = padded;
+   return true;
+}
+
 static uint32_t
 yttrium_pipeline_vertex_binding_span(
    const struct yttrium_vertex_elements_state *state,
@@ -3821,7 +3857,7 @@ yttrium_pipeline_vertex_binding_span(
       const struct pipe_vertex_element *elem =
          &state->elements[state->attribs[i].location];
       const unsigned size = util_format_get_blocksize(elem->src_format);
-      if (!size)
+      if (!size || elem->src_offset > UINT32_MAX - size)
          return 0;
       span = MAX2(span, elem->src_offset + size);
    }
@@ -4118,14 +4154,24 @@ yttrium_pipeline_get_draw_upload(struct yttrium_context *yctx,
           yttrium_pipeline_instance_source_count(instance_count,
                                                 instance_divisor) :
           instance_count) : vertex_count;
-      const uint64_t offset =
-         (uint64_t)(vb ? vb->buffer_offset : 0) +
-         first * binding->stride;
-      const uint64_t size = binding->stride ? count * binding->stride :
-                                             fetch_stride;
+      const uint64_t buffer_offset = (uint64_t)(vb ? vb->buffer_offset : 0);
+      if (binding->stride &&
+          first > (UINT64_MAX - buffer_offset) / binding->stride)
+         return yttrium_pipeline_draw_upload_fail(
+            "vertex_offset_overflow", yctx, info, draw, out, binding_index,
+            source_vb, first, binding->stride);
+      const uint64_t offset = buffer_offset + first * binding->stride;
+      uint64_t size = 0;
+      if (!yttrium_pipeline_vertex_upload_size(count, binding->stride,
+                                               binding_span, &size))
+         return yttrium_pipeline_draw_upload_fail(
+            "vertex_size_overflow", yctx, info, draw, out, binding_index,
+            source_vb, count, MAX2(binding->stride, binding_span));
+      const uint64_t base_size =
+         binding->stride ? count * binding->stride : fetch_stride;
 
       if (!emulate_instance_divisor && available_bounded &&
-          (offset > available || size > available - offset))
+          (offset > available || base_size > available - offset))
          return yttrium_pipeline_draw_upload_fail(
             "vertex_range_oob", yctx, info, draw, out, binding_index,
             source_vb, offset, available);
@@ -4147,7 +4193,7 @@ yttrium_pipeline_get_draw_upload(struct yttrium_context *yctx,
 
          if (!yttrium_pipeline_add_instance_divisor_upload(
                 out, base, available, available_bounded,
-                (uint64_t)vb->buffer_offset, binding->stride,
+                (uint64_t)vb->buffer_offset, binding->stride, binding_span,
                 info->start_instance, instance_count,
                 instance_divisor))
             return yttrium_pipeline_draw_upload_fail(
@@ -4163,11 +4209,13 @@ yttrium_pipeline_get_draw_upload(struct yttrium_context *yctx,
          if (res->venus.initialized && res->venus.buffer_backed &&
              res->venus.buffer && !res->direct_bind_unsafe &&
              (res->venus.buffer_usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) {
+            const uint64_t bind_size =
+               available_bounded ? MIN2(size, available - offset) : size;
             if (!yttrium_pipeline_add_vertex_resource(
-                   out, res, res->venus_res_id, offset, size))
+                   out, res, res->venus_res_id, offset, bind_size))
                return yttrium_pipeline_draw_upload_fail(
                   "add_vertex_resource_failed", yctx, info, draw, out,
-                  binding_index, source_vb, offset, size);
+                  binding_index, source_vb, offset, bind_size);
             continue;
          }
       }
@@ -4178,6 +4226,15 @@ yttrium_pipeline_get_draw_upload(struct yttrium_context *yctx,
                "add_zero_vertex_upload_failed", yctx, info, draw, out,
                binding_index, source_vb, size,
                yctx->num_vertex_buffers);
+         continue;
+      }
+
+      if (available_bounded && size > available - offset) {
+         if (!yttrium_pipeline_add_padded_vertex_upload(
+                out, base + offset, available - offset, size))
+            return yttrium_pipeline_draw_upload_fail(
+               "add_padded_vertex_upload_failed", yctx, info, draw, out,
+               binding_index, source_vb, offset, size);
          continue;
       }
 
@@ -4300,7 +4357,12 @@ yttrium_pipeline_get_draw_auto_upload(
 
       const VkVertexInputBindingDescription *binding =
          &yctx->vertex_elements->bindings[binding_index];
-      if (!binding->stride)
+      const uint32_t binding_span =
+         yttrium_pipeline_vertex_binding_span(yctx->vertex_elements,
+                                              binding_index);
+      const uint32_t fetch_stride =
+         binding->stride ? binding->stride : binding_span;
+      if (!fetch_stride)
          return yttrium_pipeline_draw_upload_fail(
             "draw_auto_zero_stride", yctx, info, NULL, out,
             binding_index, source_vb, 0, 0);
@@ -4319,19 +4381,51 @@ yttrium_pipeline_get_draw_auto_upload(
          binding->inputRate == VK_VERTEX_INPUT_RATE_INSTANCE;
       const uint64_t first =
          instance_rate ? info->start_instance : 0;
-      const uint64_t offset =
-         (uint64_t)vb->buffer_offset + first * binding->stride;
+      const uint64_t buffer_offset = (uint64_t)vb->buffer_offset;
+      if (binding->stride &&
+          first > (UINT64_MAX - buffer_offset) / binding->stride)
+         return yttrium_pipeline_draw_upload_fail(
+            "draw_auto_vertex_offset_overflow", yctx, info, NULL, out,
+            binding_index, source_vb, first, binding->stride);
+      const uint64_t offset = buffer_offset + first * binding->stride;
       const uint64_t available =
          res->venus.allocation_size ? res->venus.allocation_size : res->size;
-      const uint64_t size =
-         instance_rate ? (uint64_t)out->instance_count * binding->stride :
-                         available > offset ? available - offset : 0;
+      uint64_t size = 0;
+      if (instance_rate) {
+         if (!yttrium_pipeline_vertex_upload_size(
+                out->instance_count, binding->stride, binding_span, &size))
+            return yttrium_pipeline_draw_upload_fail(
+               "draw_auto_vertex_size_overflow", yctx, info, NULL, out,
+               binding_index, source_vb, out->instance_count,
+               MAX2(binding->stride, binding_span));
+      } else {
+         size = available > offset ? available - offset : 0;
+      }
 
+      const uint64_t base_size =
+         instance_rate ?
+            (binding->stride ?
+                (uint64_t)out->instance_count * binding->stride :
+                fetch_stride) :
+            size;
+      const uint64_t bind_size =
+         offset <= available && base_size <= available - offset ?
+            MIN2(size, available - offset) : size;
       if (!yttrium_pipeline_add_vertex_resource(
-             out, res, res->venus_res_id, offset, size)) {
-         if (!res->data || offset > res->size || size > res->size - offset ||
-             !yttrium_pipeline_add_vertex_upload(
-                out, (const uint8_t *)res->data + offset, size))
+             out, res, res->venus_res_id, offset, bind_size)) {
+         if (!res->data || offset > res->size ||
+             base_size > res->size - offset)
+            return yttrium_pipeline_draw_upload_fail(
+               "draw_auto_add_vertex_resource_failed", yctx, info, NULL, out,
+               binding_index, source_vb, offset, size);
+         const bool uploaded =
+            size <= res->size - offset ?
+               yttrium_pipeline_add_vertex_upload(
+                  out, (const uint8_t *)res->data + offset, size) :
+               yttrium_pipeline_add_padded_vertex_upload(
+                  out, (const uint8_t *)res->data + offset,
+                  res->size - offset, size);
+         if (!uploaded)
             return yttrium_pipeline_draw_upload_fail(
                "draw_auto_add_vertex_resource_failed", yctx, info, NULL, out,
                binding_index, source_vb, offset, size);
