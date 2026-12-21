@@ -2193,6 +2193,11 @@ yttrium_resource_from_handle(struct pipe_screen *pscreen,
 
    res->venus_res_id = resinfo.ResourceInfo.Id;
 
+   /* Publish earlier work in queue order, but don't wait for every busy
+    * batch (and retire its allocations) just to open a new image. The
+    * context-scoped ATTACH_WAIT below still has to complete before Venus
+    * queries the resource. It is not replaced by the asynchronous flush.
+    */
    if (mesa_shared) {
       /* A versioned tag requires its matching storage contract, including
        * when the opened-display import option is disabled. */
@@ -2202,7 +2207,8 @@ yttrium_resource_from_handle(struct pipe_screen *pscreen,
       attach_wait.ResourceAttachWait.ResHandle = res->hAllocation;
       const bool ready = res->venus_res_id &&
          yttrium_venus_get_kmt_context(screen->venus) &&
-         yttrium_venus_flush_labeled(screen->venus, "versioned shared image import attach flush");
+         yttrium_venus_flush_async_labeled(
+            screen->venus, "versioned shared image import attach flush");
       status = ready ? screen->device->escape(screen->device, &attach_wait,
                                               sizeof(attach_wait)) : STATUS_INVALID_PARAMETER;
       const bool attached = NT_SUCCESS(status) &&
@@ -2263,8 +2269,8 @@ yttrium_resource_from_handle(struct pipe_screen *pscreen,
                          (unsigned long)res->hAllocation);
             goto skip_opened_display_import;
          }
-         if (!yttrium_venus_flush_labeled(screen->venus,
-                                          "opened display import attach flush")) {
+         if (!yttrium_venus_flush_async_labeled(
+               screen->venus, "opened display import attach flush")) {
             yttrium_trace_resource_import_state(
                YTTRIUM_TRACE_RESOURCE_IMPORT_VENUS_FAILED, 0, &open,
                templ, res, true);
@@ -2351,8 +2357,8 @@ yttrium_resource_from_handle(struct pipe_screen *pscreen,
          res = NULL;
          goto out;
       }
-      if (!yttrium_venus_flush_labeled(screen->venus,
-                                       "opened shared bind import attach flush")) {
+      if (!yttrium_venus_flush_async_labeled(
+            screen->venus, "opened shared bind import attach flush")) {
          YTTRIUM_WARN("yttrium: opened shared bind allocation Venus import failed; Venus flush failed before attach res_id=%u hAllocation=0x%lx bind=0x%x owner=resource_import\n",
                       res->venus_res_id,
                       (unsigned long)res->hAllocation,
