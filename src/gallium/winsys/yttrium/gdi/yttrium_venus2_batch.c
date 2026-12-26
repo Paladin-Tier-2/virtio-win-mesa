@@ -70,25 +70,10 @@ yttrium_venus_queue_submit(struct yttrium_venus *venus,
     * The host context dispatch waits for recording before touching the handles. */
    yttrium_venus2_ring_lock();
    uint32_t seqno;
-   bool ok = yttrium_venus_ring_publish_for_submit(venus, &seqno);
-   size_t size = vn_sizeof_vkWaitRingSeqnoMESA(venus->ring.id, 0) +
-                 vn_sizeof_vkQueueSubmit(venus->queue, 1, info, fence);
-   void *data = ok ? MALLOC(size) : NULL;
-   if (!data) {
-      yttrium_venus2_ring_unlock();
-      return false;
-   }
-   struct vn_cs_encoder enc = VN_CS_ENCODER_INITIALIZER_LOCAL(data, size);
-   vn_encode_vkWaitRingSeqnoMESA(&enc, 0, venus->ring.id, seqno);
-   vn_encode_vkQueueSubmit(&enc, 0, venus->queue, 1, info, fence);
-   if (enc.fatal_error) {
-      ok = false;
-   } else {
-      *may_have_submitted = true;
-      ok = yttrium_venus_submit_gpu(venus, data, vn_cs_encoder_get_len(&enc),
-                                     primary_writes, primary_write_count);
-   }
-   FREE(data);
+   const bool ok =
+      yttrium_venus_ring_publish_for_submit(venus, &seqno) &&
+      yttrium_venus_submit_gpu(venus, seqno, info, fence, primary_writes,
+                               primary_write_count, may_have_submitted);
    yttrium_venus2_ring_unlock();
    return ok && !yttrium_venus_batch_cancelled(venus);
 }

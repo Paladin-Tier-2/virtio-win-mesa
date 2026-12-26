@@ -19,6 +19,9 @@
 #include "yttrium_venus2_private.h"
 #include "yttrium_venus2_ring.h"
 
+#include "venus-protocol/vn_protocol_driver_queue.h"
+#include "venus-protocol/vn_protocol_driver_transport.h"
+
 enum yttrium_venus_submit_path {
    YTTRIUM_VENUS_SUBMIT_PATH_UNKNOWN = 0,
    YTTRIUM_VENUS_SUBMIT_PATH_ESCAPE = 1,
@@ -99,10 +102,13 @@ yttrium_venus_resize_submit_buffers(struct yttrium_venus *venus,
 }
 
 bool
-yttrium_venus_submit_gpu(struct yttrium_venus *venus, const void *data, size_t size,
+yttrium_venus_submit_gpu(struct yttrium_venus *venus, uint32_t seqno,
+                         const VkSubmitInfo *info, VkFence fence,
                          const D3DKMT_HANDLE *primary_writes,
-                         uint32_t primary_write_count)
+                         uint32_t primary_write_count, bool *may_have_submitted)
 {
+   const size_t size = vn_sizeof_vkWaitRingSeqnoMESA(venus->ring.id, seqno) +
+                       vn_sizeof_vkQueueSubmit(venus->queue, 1, info, fence);
    const size_t overhead = sizeof(VIOGPU_COMMAND_HDR) + sizeof(VIOGPU_TIMELINE_SUBMIT);
    struct gdikmt_context *ctx = venus->kmt_ctx;
    if ((primary_write_count && !primary_writes) ||
@@ -124,10 +130,20 @@ yttrium_venus_submit_gpu(struct yttrium_venus *venus, const void *data, size_t s
    header->size = (UINT)(sizeof(*packet) + size);
    packet->RingIndex = 1;
    packet->Reserved = 0;
-   memcpy(packet + 1, data, size);
+
+   /* Resize can replace the runtime buffer. Encode into its final payload
+    * only after that callback, while the submitter still owns the ring. */
+   struct vn_cs_encoder enc =
+      VN_CS_ENCODER_INITIALIZER_LOCAL((void *)(packet + 1), size);
+   vn_encode_vkWaitRingSeqnoMESA(&enc, 0, venus->ring.id, seqno);
+   vn_encode_vkQueueSubmit(&enc, 0, venus->queue, 1, info, fence);
+   if (enc.fatal_error || vn_cs_encoder_get_len(&enc) != size)
+      return false;
+
    struct gdikmt_render render = {0};
    render.CommandLength = (UINT)(overhead + size);
    render.AllocationCount = primary_write_count;
+   *may_have_submitted = true;
    NTSTATUS status = ctx->render(ctx, &render);
    if (!NT_SUCCESS(status)) {
       YTTRIUM_WARN("yttrium: ERROR scheduled GPU submit owner=venus2 hr=%lx\n", (unsigned long)status);
