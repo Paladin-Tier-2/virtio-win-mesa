@@ -3079,18 +3079,23 @@ yttrium_venus_wait_fence_completion(struct yttrium_venus *venus,
 {
    const uint64_t start_ms = GetTickCount64();
    uint64_t last_report_ms = start_ms;
-   DWORD poll_interval_ms = 1;
+   HANDLE timer = NULL;
+   const DWORD initial_delay_us = 250;
+   DWORD delay_us = initial_delay_us;
+   VkResult result;
 
    for (;;) {
-      if (!yttrium_venus_ring_probe(venus, "internal-fence-wait-ring-probe"))
-         return VK_ERROR_DEVICE_LOST;
+      if (!yttrium_venus_ring_probe(venus, "internal-fence-wait-ring-probe")) {
+         result = VK_ERROR_DEVICE_LOST;
+         break;
+      }
 
-      const VkResult result = vn_call_vkGetFenceStatus(
+      result = vn_call_vkGetFenceStatus(
          &venus->vn_ring, venus->device_handle, fence);
       if (yttrium_venus_batch_cancelled(venus))
-         return VK_ERROR_DEVICE_LOST;
+         result = VK_ERROR_DEVICE_LOST;
       if (result != VK_NOT_READY)
-         return result;
+         break;
 
       const uint64_t now_ms = GetTickCount64();
       if (now_ms - last_report_ms >= YTTRIUM_VENUS_FENCE_WAIT_MS) {
@@ -3100,9 +3105,29 @@ yttrium_venus_wait_fence_completion(struct yttrium_venus *venus,
                       label ? label : "<unknown>");
          last_report_ms = now_ms;
       }
-      Sleep(poll_interval_ms);
-      poll_interval_ms = MIN2(poll_interval_ms * 2, 16);
+
+      /* Sleep(1) can cost a full Windows timer tick. Keep short GPU waits
+       * local to this thread without changing the system timer resolution.
+       * Older guests can still use the original backoff.
+       */
+      if (delay_us == initial_delay_us)
+         timer = CreateWaitableTimerExW(
+            NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+            TIMER_MODIFY_STATE | SYNCHRONIZE);
+
+      LARGE_INTEGER due;
+      due.QuadPart = -10LL * delay_us;
+      if (!timer || !SetWaitableTimer(timer, &due, 0, NULL, NULL, FALSE) ||
+          WaitForSingleObject(timer, INFINITE) != WAIT_OBJECT_0) {
+         delay_us = MAX2(delay_us, 1000u);
+         Sleep(delay_us / 1000);
+      }
+      delay_us = MIN2(delay_us * 2, 16000u);
    }
+
+   if (timer)
+      CloseHandle(timer);
+   return result;
 }
 
 static bool
