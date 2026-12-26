@@ -656,14 +656,11 @@ yttrium_venus_destroy_retired_allocation(
    retired->map_is_blob = false;
 }
 
-void
-yttrium_venus_destroy_retired_resource(
+static void
+yttrium_venus_destroy_retired_objects(
    struct yttrium_venus *venus,
    struct yttrium_venus_retired_resource *retired)
 {
-   if (!venus || !retired)
-      return;
-
    if (retired->pipeline)
       vn_async_vkDestroyPipeline(&venus->vn_ring, venus->device_handle,
                                  retired->pipeline, NULL);
@@ -785,16 +782,9 @@ yttrium_venus_destroy_retired_resource(
       vn_async_vkFreeMemory(&venus->vn_ring, venus->device_handle,
                             retired->memory, NULL);
 
-   if (retired->hAllocation) {
-      yttrium_venus_drain_ring(venus, "retired resource destroy");
-      yttrium_venus_destroy_retired_allocation(venus, retired);
-   }
-
    if (retired->render_target_cache_entry)
       yttrium_venus_render_target_release(
          venus, retired->render_target_cache_entry);
-
-   FREE(retired);
 }
 
 static void
@@ -802,16 +792,44 @@ yttrium_venus_destroy_retired_resources(
    struct yttrium_venus *venus,
    struct yttrium_venus_retired_resource **list)
 {
-   if (!list)
+   if (!venus || !list || !*list)
       return;
 
    struct yttrium_venus_retired_resource *retired = *list;
    *list = NULL;
+
+   /* Vulkan destroys are ordered on one ring. Wait once for the entire
+    * batch before releasing any Windows allocation backing those objects.
+    */
+   bool needs_drain = false;
+   for (struct yttrium_venus_retired_resource *r = retired; r; r = r->next) {
+      yttrium_venus_destroy_retired_objects(venus, r);
+      needs_drain |= r->hAllocation != 0;
+   }
+
+   if (needs_drain &&
+       !yttrium_venus_drain_ring(venus, "retired resource destroy")) {
+      yttrium_venus2_retain_on_teardown(venus);
+      return;
+   }
+
    while (retired) {
       struct yttrium_venus_retired_resource *next = retired->next;
-      yttrium_venus_destroy_retired_resource(venus, retired);
+      if (retired->hAllocation)
+         yttrium_venus_destroy_retired_allocation(venus, retired);
+      FREE(retired);
       retired = next;
    }
+}
+
+void
+yttrium_venus_destroy_retired_resource(
+   struct yttrium_venus *venus,
+   struct yttrium_venus_retired_resource *retired)
+{
+   if (retired)
+      retired->next = NULL;
+   yttrium_venus_destroy_retired_resources(venus, &retired);
 }
 
 void
@@ -929,18 +947,19 @@ yttrium_venus_retire_resources_after_host_wait(
    if (!list)
       return;
 
-   struct yttrium_venus_retired_resource *retired = *list;
-   *list = NULL;
-   while (retired) {
-      struct yttrium_venus_retired_resource *next = retired->next;
+   struct yttrium_venus_retired_resource **link = list;
+   while (*link) {
+      struct yttrium_venus_retired_resource *retired = *link;
+      if (retired->draw_backing_kind == YTTRIUM_VENUS_DRAW_BACKING_NONE) {
+         link = &retired->next;
+         continue;
+      }
+
+      *link = retired->next;
       retired->next = NULL;
-      if (retired->draw_backing_kind !=
-          YTTRIUM_VENUS_DRAW_BACKING_NONE)
-         yttrium_venus_recycle_draw_backing(venus, retired);
-      else
-         yttrium_venus_destroy_retired_resource(venus, retired);
-      retired = next;
+      yttrium_venus_recycle_draw_backing(venus, retired);
    }
+   yttrium_venus_destroy_retired_resources(venus, list);
 }
 
 static void
