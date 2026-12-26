@@ -1023,9 +1023,9 @@ yttrium_venus_drain_ring(struct yttrium_venus *venus, const char *label)
 
    yttrium_venus_ring_lock(venus);
 
-   if (!yttrium_venus_ring_flush_notify(venus, label, true))
-      goto out;
-
+   /* The current cursor covers every deferred notification. Check the
+    * consumer first so a completed destroy needs no guest-to-host call.
+    */
    const uint32_t seqno = venus->ring.cur;
    if (!yttrium_venus_ring_snapshot(&venus->ring, &head, &tail, &status)) {
       yttrium_venus_mark_ring_failed(venus, "drain-snapshot");
@@ -1037,15 +1037,14 @@ yttrium_venus_drain_ring(struct yttrium_venus *venus, const char *label)
       goto out;
    }
 
-   MemoryBarrier();
-   if (!yttrium_venus_ring_store_dword("tail", venus->ring.tail, seqno)) {
-      yttrium_venus_mark_ring_failed(venus, "drain-tail");
-      goto out;
-   }
-   venus->ring.published_cur = seqno;
-   MemoryBarrier();
-
-   if (!yttrium_venus_ring_notify(venus, seqno, label, true) ||
+   /* A transaction may still have a private tail. Otherwise a previous
+    * publish may have deferred its wake. In both cases an idle renderer
+    * must wake now, before we wait for the final destroy to complete.
+    */
+   const bool ready = venus->ring.published_cur == seqno
+      ? yttrium_venus_ring_flush_notify_if_idle(venus, label, true)
+      : yttrium_venus_ring_publish_tail(venus, label, true);
+   if (!ready ||
        !yttrium_venus_ring_wait_seqno(&venus->ring, seqno, label,
                                       UINT32_MAX, 0, 0)) {
       yttrium_venus_ring_snapshot(&venus->ring, &head, &tail, &status);
@@ -1061,6 +1060,8 @@ yttrium_venus_drain_ring(struct yttrium_venus *venus, const char *label)
    ok = true;
 
 out:
+   if (ok && venus->ring.cur == seqno)
+      venus->ring_notify_pending = false;
    yttrium_venus_ring_unlock(venus);
    return ok;
 }
