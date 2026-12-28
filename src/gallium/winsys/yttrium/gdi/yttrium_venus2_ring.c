@@ -77,6 +77,36 @@ yttrium_venus_ring_wait_backoff(uint32_t *iters)
       Sleep(1);
 }
 
+/* Sleep(0) can immediately reschedule the waiting vCPU. Keep fast replies
+ * on the spin path and sleep briefly when the renderer falls behind. Each
+ * waiter owns its timer, including waits outside the ring lock.
+ */
+static void
+yttrium_venus_reply_backoff(uint32_t *iters, HANDLE *timer, DWORD *delay_us)
+{
+   const uint32_t spin_limit = 512;
+   if (*iters == spin_limit)
+      *timer = CreateWaitableTimerExW(
+         NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+         TIMER_MODIFY_STATE | SYNCHRONIZE);
+
+   if (!*timer) {
+      yttrium_venus_ring_wait_backoff(iters);
+      return;
+   }
+
+   LARGE_INTEGER due;
+   due.QuadPart = -10LL * *delay_us;
+   if (SetWaitableTimer(*timer, &due, 0, NULL, NULL, FALSE) &&
+       WaitForSingleObject(*timer, INFINITE) == WAIT_OBJECT_0) {
+      *delay_us = MIN2(*delay_us * 2, 400u);
+   } else {
+      CloseHandle(*timer);
+      *timer = NULL;
+   }
+   (*iters)++;
+}
+
 static uint32_t
 yttrium_venus_ring_command_type_from_submit(
    const struct vn_ring_submit_command *submit,
@@ -734,13 +764,16 @@ yttrium_venus_ring_wait_seqno(struct yttrium_venus_ring *ring,
    if (!yttrium_venus_ring_probe(venus, "wait-seqno-ring"))
       return false;
 
+   HANDLE timer = NULL;
+   DWORD delay_us = 50;
+   bool completed = false;
    while (!yttrium_venus_ring_cursor_reached(head, seqno)) {
       if (!wait_start_us)
          wait_start_us = yttrium_trace_now_us();
       const uint64_t now = GetTickCount64();
       if (now - last_warning_ms >= YTTRIUM_VENUS_RING_WAIT_MS) {
          if (!yttrium_venus_ring_check_device(venus))
-            return false;
+            goto out;
          YTTRIUM_WARN("yttrium: Venus ring still pending owner=venus2-ring reason=awaiting-seqno elapsed_ms=%llu head=%u tail=%u seqno=%u status=0x%x command=%s(%u) command_size=%u reply_size=%u ring_cur=%u label=%s\n",
                       (unsigned long long)(now - start),
                       head, tail, seqno, status,
@@ -749,7 +782,7 @@ yttrium_venus_ring_wait_seqno(struct yttrium_venus_ring *ring,
                       label ? label : "<unknown>");
          last_warning_ms = now;
       }
-      yttrium_venus_ring_wait_backoff(&wait_backoff_iters);
+      yttrium_venus_reply_backoff(&wait_backoff_iters, &timer, &delay_us);
       if (!yttrium_venus_ring_snapshot(ring, &head, &tail, &status)) {
          yttrium_venus_mark_ring_failed(venus, "wait-seqno-snapshot");
          yttrium_venus_debug_sync_wait(
@@ -759,12 +792,13 @@ yttrium_venus_ring_wait_seqno(struct yttrium_venus_ring *ring,
             command_type, command_size, reply_size);
          yttrium_venus_trace_timing(YTTRIUM_TRACE_TIMING_VENUS_RING_WAIT_SEQNO,
                                     3, start_us, NULL, seqno, 0, 0, 0);
-         return false;
+         goto out;
       }
       if (!yttrium_venus_ring_probe(venus, "wait-seqno-ring"))
-         return false;
+         goto out;
    }
 
+   completed = true;
    if (wait_start_us) {
       yttrium_venus_debug_sync_wait(
          venus, YTTRIUM_VENUS_SYNC_WAIT_RING_SEQNO,
@@ -773,7 +807,11 @@ yttrium_venus_ring_wait_seqno(struct yttrium_venus_ring *ring,
    }
    yttrium_venus_trace_timing(YTTRIUM_TRACE_TIMING_VENUS_RING_WAIT_SEQNO,
                               0, start_us, NULL, seqno, status, head, tail);
-   return true;
+
+out:
+   if (timer)
+      CloseHandle(timer);
+   return completed;
 }
 
 bool
