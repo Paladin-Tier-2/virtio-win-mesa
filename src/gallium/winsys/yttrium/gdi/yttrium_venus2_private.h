@@ -20,6 +20,7 @@
 #include "yttrium_pipeline.h"
 #include "yttrium_venus2.h"
 #include "yttrium_venus2_ring_seqno.h"
+#include "yttrium_venus2_shared_caps.h"
 
 struct hash_table_u64;
 
@@ -680,6 +681,9 @@ struct yttrium_venus {
    bool null_descriptor;
    uint8_t compute_sampled_buffer_formats[PIPE_FORMAT_COUNT];
    VkPhysicalDeviceMemoryProperties memory_props;
+   VkPhysicalDeviceIDProperties identity;
+   SRWLOCK shared_caps_lock;
+   struct yttrium_shared_caps shared_caps;
    VkSampleCountFlags framebuffer_sample_counts;
    VkSampleCountFlags framebuffer_no_attachments_sample_counts;
    float max_sampler_anisotropy;

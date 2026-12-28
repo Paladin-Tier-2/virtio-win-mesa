@@ -1064,13 +1064,16 @@ yttrium_venus_create_device_objects(struct yttrium_venus *venus)
       texel_buffer_props.pNext = properties_pnext;
       properties_pnext = &texel_buffer_props;
    }
+   venus->identity.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+   venus->identity.pNext = properties_pnext;
    VkPhysicalDeviceProperties2 properties2 = {
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
-      .pNext = properties_pnext,
+      .pNext = &venus->identity,
    };
    vn_call_vkGetPhysicalDeviceProperties2(&venus->vn_ring,
                                           venus->physical_device,
                                           &properties2);
+   venus->identity.pNext = NULL;
    venus->texel_buffer_offset_alignment =
       properties2.properties.limits.minTexelBufferOffsetAlignment;
    venus->texel_buffer_alignment =
@@ -15044,6 +15047,7 @@ yttrium_venus2_create(struct gdikmt_device *device)
    if (!venus)
       return NULL;
 
+   InitializeSRWLock(&venus->shared_caps_lock);
    const uint32_t initial_batch_count = yttrium_venus_batch_count();
    venus->batches =
       CALLOC(YTTRIUM_VENUS_BATCH_COUNT_MAX, sizeof(*venus->batches));

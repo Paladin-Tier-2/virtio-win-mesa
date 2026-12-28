@@ -59,6 +59,15 @@ if with_tests
     suite : ['yttrium'],
   )
   test(
+    'yttrium_venus2_shared_caps',
+    executable(
+      'yttrium_venus2_shared_caps_test',
+      files('tests/yttrium_venus2_shared_caps_test.c'),
+      include_directories : include_directories('.'),
+    ),
+    suite : ['yttrium'],
+  )
+  test(
     'yttrium_vertex_span',
     executable(
       'yttrium_vertex_span_test',

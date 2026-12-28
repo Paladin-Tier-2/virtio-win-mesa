@@ -1270,6 +1270,27 @@ yttrium_venus_query_optimal_shared_image(
    VkResult *out_query_result)
 {
    *out_external_features = 0;
+   if (venus->failed)
+      return VK_ERROR_DEVICE_LOST;
+
+   const struct yttrium_shared_format format = {
+      .modifier = data->drm_modifier, .planes = data->drm_plane_count,
+      .version = data->version, .format = data->vk_format,
+      .views = {data->view_formats[0], data->view_formats[1]},
+      .usage = data->vk_usage, .flags = data->vk_flags,
+      .handle_types = data->handle_types,
+   };
+   /* DWM often opens several tiles with the same format in one frame.
+    * Never hold this lock across a synchronous Venus request. */
+   AcquireSRWLockShared(&venus->shared_caps_lock);
+   const struct yttrium_shared_caps cached = venus->shared_caps;
+   ReleaseSRWLockShared(&venus->shared_caps_lock);
+   if (yttrium_shared_caps_match(&cached, &format, width, height)) {
+      *out_query_result = VK_SUCCESS;
+      *out_external_features = cached.external_features;
+      return VK_SUCCESS;
+   }
+
    const VkFormat views[2] = {data->view_formats[0], data->view_formats[1]};
    const uint32_t view_count = yttrium_optimal_image_view_count(data);
    const VkImageFormatListCreateInfo format_list = {
@@ -1350,6 +1371,14 @@ yttrium_venus_query_optimal_shared_image(
       if ((view_properties.optimalTilingFeatures & required_format) != required_format)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
    }
+   AcquireSRWLockExclusive(&venus->shared_caps_lock);
+   venus->shared_caps = (struct yttrium_shared_caps) {
+      .format = format,
+      .max_width = properties.imageFormatProperties.maxExtent.width,
+      .max_height = properties.imageFormatProperties.maxExtent.height,
+      .external_features = *out_external_features,
+   };
+   ReleaseSRWLockExclusive(&venus->shared_caps_lock);
    return VK_SUCCESS;
 }
 
@@ -1476,35 +1505,26 @@ yttrium_venus_create_optimal_shared_storage(
       YTTRIUM_WARN("yttrium: ERROR optimal shared image unsupported owner=venus2 res_id=%u reason=scheduled-submit-required-for-cross-device-ordering action=fail-image\n", resource_id);
       return false;
    }
-   /* OPTIMAL external storage is an opaque driver/device layout. The current
-    * renderer does not check these identities when attaching/importing an fd.
-    * Query locally for both endpoints before accepting that implicit layout. */
-   VkPhysicalDeviceIDProperties identity = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES,
-   };
-   VkPhysicalDeviceProperties2 device_properties = {
-      .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &identity,
-   };
-   vn_call_vkGetPhysicalDeviceProperties2(&venus->vn_ring, venus->physical_device,
-                                          &device_properties);
-   if (venus->failed || !yttrium_shared_image_uuid_valid(identity.deviceUUID) ||
-       !yttrium_shared_image_uuid_valid(identity.driverUUID)) {
+   /* Still validate every alias against the selected device and driver. */
+   const VkPhysicalDeviceIDProperties *identity = &venus->identity;
+   if (venus->failed || !yttrium_shared_image_uuid_valid(identity->deviceUUID) ||
+       !yttrium_shared_image_uuid_valid(identity->driverUUID)) {
       YTTRIUM_WARN("yttrium: ERROR optimal shared image identity unavailable owner=venus2 res_id=%u reason=missing-device-or-driver-UUID action=fail-image\n", resource_id);
       return false;
    }
    if (resource_id) {
       const bool same_device =
-         !memcmp(data->device_uuid, identity.deviceUUID, VK_UUID_SIZE);
+         !memcmp(data->device_uuid, identity->deviceUUID, VK_UUID_SIZE);
       const bool same_driver =
-         !memcmp(data->driver_uuid, identity.driverUUID, VK_UUID_SIZE);
+         !memcmp(data->driver_uuid, identity->driverUUID, VK_UUID_SIZE);
       if (!same_device || !same_driver) {
          YTTRIUM_WARN("yttrium: ERROR optimal shared image identity rejected owner=venus2 res_id=%u same_device=%u same_driver=%u reason=opaque-layout-UUID-mismatch action=fail-image\n",
                       resource_id, same_device, same_driver);
          return false;
       }
    } else {
-      memcpy(data->device_uuid, identity.deviceUUID, VK_UUID_SIZE);
-      memcpy(data->driver_uuid, identity.driverUUID, VK_UUID_SIZE);
+      memcpy(data->device_uuid, identity->deviceUUID, VK_UUID_SIZE);
+      memcpy(data->driver_uuid, identity->driverUUID, VK_UUID_SIZE);
    }
    VkExternalMemoryFeatureFlags external_features = 0;
    VkResult raw_query_result = VK_SUCCESS;
