@@ -9,6 +9,7 @@
 #include <d3dkmthk.h>
 #include <string.h>
 #include "pipe/p_state.h"
+#include "util/u_atomic.h"
 
 typedef unsigned char boolean;
 
@@ -161,14 +162,13 @@ gdikmt_device_get_reset_status(struct gdikmt_device *device)
    if (!device)
       return PIPE_NO_RESET;
 
-   return (enum pipe_reset_status)InterlockedCompareExchange(
-      &device->reset_status, PIPE_NO_RESET, PIPE_NO_RESET);
+   return (enum pipe_reset_status)p_atomic_read(&device->reset_status);
 }
 
 static inline bool
 gdikmt_device_is_removed(struct gdikmt_device *device)
 {
-   return device && InterlockedCompareExchange(&device->device_removed, 0, 0);
+   return device && p_atomic_read(&device->device_removed);
 }
 
 static inline void
