@@ -73,7 +73,17 @@ static bool
 yttrium_pipeline_key_equal(const struct yttrium_pipeline_key *a,
                            const struct yttrium_pipeline_key *b)
 {
-   return memcmp(a, b, sizeof(*a)) == 0;
+   /* The Windows cross-build's memcmp walks large keys byte by byte.
+    * Fixed-size blocks let the compiler compare several fields at once. */
+   const uint8_t *left = (const uint8_t *)a;
+   const uint8_t *right = (const uint8_t *)b;
+   const size_t block = 32;
+   size_t offset = 0;
+   for (; offset + block <= sizeof(*a); offset += block) {
+      if (memcmp(left + offset, right + offset, block))
+         return false;
+   }
+   return memcmp(left + offset, right + offset, sizeof(*a) - offset) == 0;
 }
 
 static uint32_t
@@ -2901,8 +2911,8 @@ yttrium_pipeline_get(struct yttrium_context *yctx,
       return NULL;
    const uint32_t key_hash = yttrium_pipeline_key_hash(&key);
 
-   if (yctx->pipeline && yttrium_pipeline_key_equal(&yctx->pipeline->key,
-                                                    &key)) {
+   if (yctx->pipeline && yctx->pipeline->key_hash == key_hash &&
+       yttrium_pipeline_key_equal(&yctx->pipeline->key, &key)) {
       yttrium_pipeline_record_current_identity(yctx, dst, zs, draw_state);
       return yctx->pipeline;
    }
